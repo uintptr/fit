@@ -1,0 +1,17 @@
+[package]
+name = "fit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aes-siv = "0.8.0"
+age = "0.13.0"
+anyhow = "1.0.105"
+data-encoding = "2.12.0"
+flate2 = "1.2.0"
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+zeroize = "1.9.2"
