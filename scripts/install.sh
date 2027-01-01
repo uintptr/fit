@@ -1,7 +1,8 @@
 #!/bin/bash
 # Installs the latest release of fit, or upgrades to it:
 #   curl -fsSL https://raw.githubusercontent.com/uintptr/fit/main/scripts/install.sh | bash
-# Set FIT_INSTALL_DIR to install somewhere other than ~/.local/bin.
+# Somewhere other than ~/.local/bin:
+#   curl -fsSL <the same> | sudo bash -s -- --location /usr/local/bin
 set -euo pipefail
 
 RELEASE="https://github.com/uintptr/fit/releases/latest/download"
@@ -50,7 +51,17 @@ check_sum() {
 
 main() {
     local dir platform archive program found
-    dir="${FIT_INSTALL_DIR:-$HOME/.local/bin}"
+    dir="$HOME/.local/bin"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --location)
+                [ -n "${2:-}" ] || fail "--location needs a directory"
+                dir="$2"
+                shift 2
+                ;;
+            *) fail "unknown option $1. There's only --location <directory>" ;;
+        esac
+    done
     platform=$(detect_platform)
     archive="fit-$platform.tar.gz"
 
@@ -85,4 +96,4 @@ main() {
 }
 
 # Last, so that nothing happens if only a part of this script arrives.
-main
+main "$@"

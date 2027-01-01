@@ -25,8 +25,7 @@ This puts the latest release in `~/.local/bin`, which must be on your PATH. Run 
 again to upgrade. To install somewhere else, such as for all users:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/uintptr/fit/main/scripts/install.sh |
-  sudo env FIT_INSTALL_DIR=/usr/local/bin bash
+curl -fsSL https://raw.githubusercontent.com/uintptr/fit/main/scripts/install.sh | sudo bash -s -- --location /usr/local/bin
 ```
 
 Or build it yourself, with [Rust](https://rustup.rs) installed:
