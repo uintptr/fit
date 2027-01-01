@@ -15,10 +15,24 @@ It's a git [remote helper]: git runs `git-remote-fit` for URLs starting with
 
 ## Install
 
-Once per machine, with [Rust](https://rustup.rs) installed:
+Once per machine, on Linux (x64, arm64) or macOS (Apple silicon):
 
 ```sh
-cargo install --path .      # ~/.cargo/bin must be on your PATH
+curl -fsSL https://raw.githubusercontent.com/uintptr/fit/main/scripts/install.sh | bash
+```
+
+This puts the latest release in `~/.local/bin`, which must be on your PATH. Run it
+again to upgrade. To install somewhere else, such as for all users:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/uintptr/fit/main/scripts/install.sh |
+  sudo env FIT_INSTALL_DIR=/usr/local/bin bash
+```
+
+Or build it yourself, with [Rust](https://rustup.rs) installed:
+
+```sh
+cargo install --git https://github.com/uintptr/fit      # ~/.cargo/bin must be on your PATH
 ```
 
 ## Set up a repository
@@ -146,7 +160,9 @@ like SSH's `known_hosts`.
 
 The first time a machine contacts a repository, fit goes by the identities made for
 that URL, or for a repository of the same name. It refuses a key that none of them
-was made for, or that another one replaces. If there are no such identities, as with
+was made for, or that another one replaces. So if someone shares a repository with you
+that's called the same as one of yours, fit asks you to accept its key first, with the
+command below. If there are no such identities, as with
 those from `age-keygen`, fit accepts the key that the server has. To be sure in that
 case, get the fingerprint from someone who has access (`git fit info`), and before
 cloning, run

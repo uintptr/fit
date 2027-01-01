@@ -639,6 +639,8 @@ fn fit_commands_explain_themselves() {
     w.git("a", &["remote", "add", "origin", &w.url()]);
     w.git("a", &["remote", "add", "plain", "server.git"]);
     assert!(w.git("a", &["fit", "-h"]).contains("usage"));
+    let version = format!("fit {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(w.git("a", &["fit", "--version"]), version);
     assert!(
         w.fails("alice", "a", &["fit", "info"])
             .contains("nothing has been pushed")
@@ -1637,6 +1639,46 @@ fn an_accepted_key_is_remembered_for_the_whole_machine() {
     }
     // Identity files are never touched again.
     assert_eq!(files.iter().map(text).collect::<Vec<_>>(), before);
+}
+
+#[test]
+fn repositories_of_the_same_name_are_not_mixed_up() {
+    let w = World::new();
+    w.pushed();
+    let file = w.identities("alice")[0].clone();
+    let good = fingerprint(&w.git("a", &["fit", "info"]));
+    let public = noted(&file, "# public key: ");
+    w.copy_identity(&file, "laptop");
+    // Someone shares theirs with alice. Nothing on her laptop is about that one.
+    let id = w.other_server("bob", "bob/Server.git", &[&public]);
+    let bobs = format!("fit::{}", w.path("bob/Server.git").display());
+    w.git(".", &["init", "-q", "c"]);
+    w.commit("c", "f", "for alice's eyes only");
+    for args in [
+        &["clone", "-q", &bobs, "b"][..],
+        &["-C", "c", "push", &bobs, "main:other"],
+    ] {
+        let err = w.fails("laptop", ".", args);
+        assert!(err.contains("the same name as another"), "{err}");
+        assert!(err.contains(&format!("for {}, says", w.path("server.git").display())));
+        assert!(
+            err.contains(&format!("git fit trust {id} {bobs}\n")),
+            "{err}"
+        );
+        assert!(
+            err.contains(&good) && !err.contains("ISN'T THE ONE"),
+            "{err}"
+        );
+    }
+    w.git_as("laptop", ".", &["fit", "trust", &id, &bobs]);
+    w.git_as("laptop", ".", &["clone", "-q", &bobs, "b"]);
+    // That says nothing about her own, under any URL.
+    w.serve("bob/Server.git", "server.git");
+    let other = format!("fit::file://{}", w.path("server.git").display());
+    let err = w.fails("laptop", ".", &["clone", "-q", &w.url(), "d"]);
+    assert!(err.contains("ISN'T THE ONE"), "{err}");
+    let err = w.fails("laptop", ".", &["clone", "-q", &other, "d"]);
+    assert!(err.contains("If it should be the same one, don't"), "{err}");
 }
 
 #[test]

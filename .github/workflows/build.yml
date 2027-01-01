@@ -1,0 +1,128 @@
+name: Build
+
+on:
+    push:
+        branches: [main]
+        tags: ["v*"]
+    pull_request:
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+env:
+    CARGO_TERM_COLOR: always
+
+defaults:
+    run:
+        shell: bash
+
+jobs:
+    lint:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: Check formatting
+              run: |
+                  rustup toolchain install stable --profile minimal --component rustfmt
+                  cargo +stable fmt --check
+
+            - name: Check the install script
+              run: shellcheck scripts/install.sh
+
+    build:
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - os: ubuntu-latest
+                      target: x86_64-unknown-linux-musl
+                      platform: linux-amd64
+                    - os: ubuntu-24.04-arm
+                      target: aarch64-unknown-linux-musl
+                      platform: linux-arm64
+                    - os: macos-latest
+                      target: aarch64-apple-darwin
+                      platform: darwin-arm64
+        runs-on: ${{ matrix.os }}
+        env:
+            CARGO_BUILD_TARGET: ${{ matrix.target }}
+            RUSTUP_TOOLCHAIN: stable
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: Install Rust
+              run: rustup toolchain install stable --profile minimal --component clippy --target "$CARGO_BUILD_TARGET"
+
+            - name: Build
+              run: cargo build --release --locked
+
+            # So that they run on any distribution, whatever its glibc.
+            - name: Check that the programs are static
+              if: endsWith(matrix.target, '-linux-musl')
+              run: |
+                  for program in git-fit git-remote-fit; do
+                      file "target/$CARGO_BUILD_TARGET/release/$program" | grep static
+                  done
+
+            # With the same binaries that get released.
+            - name: Test
+              run: cargo test --release --locked
+
+            - name: Run clippy
+              run: cargo clippy --release --locked --all-targets -- -D warnings
+
+            - name: Pack
+              env:
+                  PLATFORM: ${{ matrix.platform }}
+              run: tar -czf "fit-$PLATFORM.tar.gz" -C "target/$CARGO_BUILD_TARGET/release" git-fit git-remote-fit
+
+            - name: Check that the tag is this version
+              if: startsWith(github.ref, 'refs/tags/')
+              run: |
+                  version=$("target/$CARGO_BUILD_TARGET/release/git-fit" --version)
+                  echo "$version, tagged $GITHUB_REF_NAME"
+                  test "$version" = "fit ${GITHUB_REF_NAME#v}"
+
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: fit-${{ matrix.platform }}
+                  path: fit-${{ matrix.platform }}.tar.gz
+                  if-no-files-found: error
+
+    release:
+        needs: [lint, build]
+        if: startsWith(github.ref, 'refs/tags/')
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/download-artifact@v8
+              with:
+                  path: dist
+                  merge-multiple: true
+
+            - name: Publish
+              working-directory: dist
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  GH_REPO: ${{ github.repository }}
+              run: |
+                  sha256sum fit-*.tar.gz | tee SHA256SUMS
+                  gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes fit-*.tar.gz SHA256SUMS
+
+    # The way the README says to.
+    install:
+        needs: release
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        runs-on: ${{ matrix.os }}
+        steps:
+            - name: Install the release
+              run: |
+                  curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/scripts/install.sh" | bash
+                  export PATH="$HOME/.local/bin:$PATH"
+                  test "$(git fit --version)" = "fit ${GITHUB_REF_NAME#v}"

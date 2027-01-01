@@ -18,6 +18,7 @@ usage: git fit init [--add <key>]... [<url>] [<remote>]
        git fit trust <fingerprint> [<remote>]
            Accept a key that was rotated on another machine. With a fit:: URL, also
            works outside of a repository, to clone it after that.
+       git fit --version
 
 <remote> is a remote's name or a fit:: URL, by default origin. <key> is an age
 public key (age1pq1...); for --remove, its beginning will do.";
@@ -34,6 +35,10 @@ fn run() -> Result<()> {
     let (command, args) = match args.split_first() {
         Some((c, _)) if ["-h", "--help", "help"].contains(&c.as_str()) => {
             println!("{USAGE}");
+            return Ok(());
+        }
+        Some((c, _)) if ["-V", "--version"].contains(&c.as_str()) => {
+            println!("fit {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some((command, args)) => (command.as_str(), args),

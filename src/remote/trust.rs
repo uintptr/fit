@@ -322,11 +322,15 @@ impl Remote {
 
         let place = self.place();
         let mut expected: Vec<&Note> = current().filter(|n| n.url == place).collect();
-        if expected.is_empty() {
-            // It may have been made under another URL for the same repository.
+        let is_certain = !expected.is_empty();
+        if !is_certain {
+            // It may have been made under another URL for the same repository. URLs
+            // say too little to rule that out, so the user has to. Many servers
+            // don't care about case.
             let name = file_name(&place);
-            let is_same = |n: &&Note| !n.url.is_empty() && file_name(&n.url) == name;
-            expected = current().filter(is_same).collect();
+            let is_alike = |n: &&Note| file_name(&n.url).eq_ignore_ascii_case(&name);
+            let named = current().filter(|n| !n.url.is_empty());
+            expected = named.filter(is_alike).collect();
         }
         if expected.iter().any(|n| n.key == id) {
             return Ok(());
@@ -348,6 +352,24 @@ impl Remote {
             // Nobody told us anything.
             return Ok(());
         };
+        if !is_certain && telling.is_none() {
+            bail!(
+                "this has the same name as another repository of yours, but not the same key.\n\
+                 \x20 here:  {id}\n\
+                 \x20 there: {}\n\
+                 \x20   for {}, says\n\
+                 \x20   {}\n\
+                 If they are two different repositories, for example because someone shares\n\
+                 this one with you, accept its key with\n\
+                 \x20 git fit trust {id} fit::{}\n\
+                 If it should be the same one, don't: someone may be trying to read what you\n\
+                 push. `git fit info` shows the right key to those who have access.",
+                note.key,
+                note.url,
+                note.place,
+                self.url_to_type()
+            );
+        }
         let why = match telling {
             Some(_) => {
                 "That one was made to replace the one on the server. So either rotating failed,\n\
