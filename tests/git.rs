@@ -13,8 +13,10 @@ struct World {
 impl World {
     /// An empty server.
     fn new() -> Self {
+        // On macOS, there's a symlink in its path, which git and fit resolve.
+        let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
         let w = World {
-            root: tempfile::tempdir().unwrap(),
+            root: tempfile::tempdir_in(temp).unwrap(),
         };
         fs::write(
             w.path("gitconfig"),
