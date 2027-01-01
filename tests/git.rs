@@ -18,10 +18,13 @@ impl World {
         let w = World {
             root: tempfile::tempdir_in(temp).unwrap(),
         };
+        // After fetching, git tidies up in the background. `git fsck` fails if that
+        // replaces a pack at the wrong moment, so here, it has to finish first.
         fs::write(
             w.path("gitconfig"),
             "[user]\nname = Secret Author\nemail = secret@example.com\n\
-             [init]\ndefaultBranch = main\n[advice]\ndetachedHead = false\n",
+             [init]\ndefaultBranch = main\n[advice]\ndetachedHead = false\n\
+             [maintenance]\nautoDetach = false\n[gc]\nautoDetach = false\n",
         )
         .unwrap();
         w.git(".", &["init", "-q", "--bare", "server.git"]);
@@ -174,7 +177,7 @@ fn clone_restores_everything_and_the_server_sees_nothing() {
     let w = World::new();
     w.git(".", &["init", "-q", "a"]);
     w.commit("a", "secret-dir/secret name é.txt", "secret-contents\n");
-    fs::write(w.path("a/empty"), "").unwrap();
+    fs::write(w.path("a/nothing-inside"), "").unwrap();
     fs::write(
         w.path("a/binary"),
         (0..=255).cycle().take(9999).collect::<Vec<u8>>(),
@@ -190,7 +193,7 @@ fn clone_restores_everything_and_the_server_sees_nothing() {
     w.git("a", &["update-index", "--add", "--cacheinfo", &submodule]);
     w.git("a", &["commit", "-qm", "secret-message with submodule"]);
     w.git("a", &["checkout", "-qb", "feature/secret-branch", "HEAD~2"]);
-    w.commit("a", "side", "3");
+    w.commit("a", "sideways", "3");
     w.git("a", &["checkout", "-q", "main"]);
     w.git(
         "a",
@@ -250,8 +253,16 @@ fn clone_restores_everything_and_the_server_sees_nothing() {
     let mut seen = String::from_utf8_lossy(&all.stdout).to_lowercase();
     seen += &w.server_ref("");
     assert!(seen.len() > 1000);
+    // Scrambled text has every word of four letters or so in it sooner or later.
     for word in [
-        "secret", "binary", "empty", "side", "feature", "main", "100755", "120000",
+        "secret",
+        "binary",
+        "nothing",
+        "sideways",
+        "feature",
+        "heads/main",
+        "100755",
+        "120000",
     ] {
         assert!(!seen.contains(word), "{word:?} is visible on the server");
     }
