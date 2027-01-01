@@ -88,6 +88,73 @@ These are ordinary [age](https://age-encryption.org) identity files, and they
 aren't protected by a passphrase: anyone who has the file, and can reach the
 server, can read the repository.
 
+fit adds a few lines that are comments to age, and never changes the file again:
+
+```
+# fit identity for git@github.com:you/private.git
+# created: 2026-12-31T18:04:05Z
+# repository key: 9c1d22ab40f7e6135b8894d0c2fa7e31
+# replaces: 5b0e77c9d1a3426f8e9046b7f21c83da
+# public key: age1pq1...
+```
+
+The fingerprint of the repository key it was made for, and after
+[rotating](#roll-the-keys), those of the keys before that one, tell your other
+machines which key to expect.
+
+### Keep them in a password manager
+
+fit can also get identities from a command, and have another one keep the new ones,
+instead of files. With [ubw](https://github.com/uintptr/ubw), for Bitwarden and
+Vaultwarden:
+
+```sh
+git config --global fit.readCommand "ubw notes show fit/"
+git config --global fit.saveCommand "ubw notes create"
+```
+
+From then on, `git fit init` and `git fit rotate` save new identities in your vault,
+as secure notes named `fit/<repository>-<fingerprint>`. On another machine, these two
+settings are all you need to clone.
+
+To move an identity that's in a file, and check before deleting it that the vault
+has the same:
+
+```sh
+cd ~/.config/fit/identities
+ubw notes create fit/private-9c1d22ab < private-9c1d22ab.txt
+ubw notes show fit/private-9c1d22ab | cmp - private-9c1d22ab.txt && rm private-9c1d22ab.txt
+```
+
+Any password manager with a command line will do:
+
+- `fit.readCommand` prints identities, one after the other, each in the format above.
+  fit runs it if no file opens the repository.
+- `fit.saveCommand` gets the name as its last argument, and the identity on stdin. If
+  it fails, or if the read command doesn't print the new identity after that, fit
+  stops before changing anything on the server.
+
+Fetching and pushing then need the password manager unlocked and reachable.
+
+### Which key to expect
+
+A server could swap the repository key for one of its own, to read what you push
+next. So fit remembers the fingerprint of each repository's key, by URL, in
+`~/.config/fit/known_keys`, and refuses any other, unless one of your identities
+says that it replaces the one fit knows. All clones on a machine share that file,
+like SSH's `known_hosts`.
+
+The first time a machine contacts a repository, fit goes by the identities made for
+that URL, or for a repository of the same name. It refuses a key that none of them
+was made for, or that another one replaces. If there are no such identities, as with
+those from `age-keygen`, fit accepts the key that the server has. To be sure in that
+case, get the fingerprint from someone who has access (`git fit info`), and before
+cloning, run
+
+```sh
+git fit trust <fingerprint> fit::<url>
+```
+
 ## Roll the keys
 
 ```sh
@@ -102,15 +169,22 @@ very moment are carried over, or their push fails and can be repeated.
 If a branch is protected against force pushes on the server, lift that for the
 time being.
 
-Back up the new identity file. Then, for each other clone, copy the file to that
-machine and run the command that `rotate` printed:
+Your other machines switch to the new key by themselves, once they have the new
+identity. With a [password manager](#keep-them-in-a-password-manager), they do
+already. With files, back up the new file, and copy it to each of them. It doesn't
+matter how many rotations a machine missed, or who did them.
+
+Other people's clones refuse to work with the repository after that, because a key
+that changes unannounced could also mean that someone has tampered with the server.
+There, run the command that `rotate` printed, once per machine and URL:
 
 ```sh
 git fit trust <fingerprint>
 ```
 
-Until then, those clones refuse to work with the repository, because a key that
-changes unannounced could also mean that someone has tampered with the server.
+If rotating fails, it says whether there's an identity left over that you should
+delete. Don't keep one that never came into use: machines that are new to the
+repository would expect its key. `git fit info` mentions it too.
 
 Rotating protects what you push **from then on**. The old identity still opens
 copies made earlier, and servers can hold on to replaced data for a while. If a
@@ -150,10 +224,12 @@ made on this machine: only your own is replaced.
 These are git settings, so `git config` sets them, with `--global` for all
 repositories.
 
-| Setting          | Meaning                                                               |
-|------------------|-----------------------------------------------------------------------|
-| `fit.identities` | directory with identity files, if not `~/.config/fit/identities`      |
-| `fit.recipient`  | public key to give access to every new repository; repeatable         |
+| Setting           | Meaning                                                          |
+|-------------------|------------------------------------------------------------------|
+| `fit.identities`  | directory with identity files, if not `~/.config/fit/identities` |
+| `fit.readCommand` | command that prints more identities                              |
+| `fit.saveCommand` | command that keeps new identities, instead of a file             |
+| `fit.recipient`   | public key to give access to every new repository; repeatable    |
 
 ## What the server can see
 
@@ -178,9 +254,9 @@ with.
   gives back the same commit ids, and signatures stay valid.
 - Each branch and tag on the server points to a sealed statement of its name and
   commit, so the server can't pass one off as another.
-- `.git/fit` holds a mirror of the encrypted repository. It's safe to delete,
-  except that it also remembers the repository key's fingerprint, which is how a
-  server that swaps the key gets caught.
+- `.git/fit` holds a mirror of the encrypted repository. It's safe to delete if
+  `~/.config/fit/known_keys` lists the repository. Otherwise, it's the only place
+  that says which key to expect.
 - After rotating, branches and tags keep the scrambled names they had, so that
   the server's settings for them still apply.
 

@@ -4,7 +4,7 @@
 //! recipients; everything else uses AES-SIV keys derived from it. SIV is
 //! deterministic, which is what keeps unchanged files unchanged on the server.
 
-use crate::identity::{self, Identities};
+use crate::identity::{self, Identities, Stored};
 use aes_siv::{KeyInit, siv::Aes256Siv};
 use anyhow::{Context, Result, anyhow, bail};
 use data_encoding::{BASE32_NOPAD, BASE64, HEXLOWER};
@@ -12,7 +12,6 @@ use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 const KEY_MAGIC: &[u8] = b"fit-repo-key-v1\n";
@@ -44,14 +43,14 @@ impl Master {
         )
     }
 
-    /// Also returns the files of the identities that open it.
-    pub fn unwrap(wrapped: &[u8], identities: &Identities) -> Result<(Self, Vec<PathBuf>)> {
-        let (files, plain) = identities.decrypt(wrapped)?;
+    /// Also returns the identities that open it.
+    pub fn unwrap(wrapped: &[u8], identities: &Identities) -> Result<(Self, Vec<Stored>)> {
+        let (fitting, plain) = identities.decrypt(wrapped)?;
         let key = plain
             .strip_prefix(KEY_MAGIC)
             .and_then(|k| <[u8; MASTER_LEN]>::try_from(k).ok())
             .context("unknown repository key format (made by a newer fit?)")?;
-        Ok((Self(Zeroizing::new(key)), files))
+        Ok((Self(Zeroizing::new(key)), fitting))
     }
 }
 

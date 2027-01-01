@@ -4,22 +4,26 @@
 //! URL and any authentication that works with git works here.
 
 mod keys;
+mod trust;
 mod url;
 
 use crate::codec::Codec;
 use crate::config::RefName;
 use crate::git::{Kind, Oid, PackWriter, Repo};
+use crate::identity::Identities;
 use anyhow::{Context, Result, ensure};
 use data_encoding::HEXLOWER;
 use keys::Key;
 pub use keys::{Access, Info, NotEmpty};
 use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::process::Stdio;
+pub(crate) use url::file_name;
 pub use url::without_password;
 
 /// Holds the repository key, encrypted with age, and its config.
@@ -43,6 +47,10 @@ pub struct Remote {
     /// None if the server is empty.
     key: Option<Key>,
     refs: Refs,
+    identities: OnceCell<Identities>,
+    /// Take all of the user's identities into account, rather than making do with
+    /// the first that work.
+    pub thorough: bool,
     pub quiet: bool,
     pub progress: bool,
     pub follow_tags: bool,
@@ -50,7 +58,7 @@ pub struct Remote {
     /// From --force-with-lease: what the user expects a ref to be right now.
     pub leases: HashMap<RefName, Vec<u8>>,
     /// Deletes the mirror when there's no repository to keep it in.
-    _temp: Option<tempfile::TempDir>,
+    temp: Option<tempfile::TempDir>,
 }
 
 /// The server's refs, under their real names.
@@ -147,12 +155,14 @@ impl Remote {
             mirror,
             key: None,
             refs: Refs::default(),
+            identities: OnceCell::new(),
+            thorough: false,
             quiet: false,
             progress: false,
             follow_tags: false,
             dry_run: false,
             leases: HashMap::new(),
-            _temp: temp,
+            temp,
         })
     }
 

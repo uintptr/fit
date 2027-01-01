@@ -16,7 +16,8 @@ usage: git fit init [--add <key>]... [<url>] [<remote>]
            Make a new identity and a new repository key, and encrypt everything
            on the server again. Can also give or take away someone's access.
        git fit trust <fingerprint> [<remote>]
-           Accept a key that was rotated from another clone.
+           Accept a key that was rotated on another machine. With a fit:: URL, also
+           works outside of a repository, to clone it after that.
 
 <remote> is a remote's name or a fit:: URL, by default origin. <key> is an age
 public key (age1pq1...); for --remove, its beginning will do.";
@@ -146,7 +147,14 @@ fn init(url: Option<&str>, remote: &str, add: &[String]) -> Result<()> {
         println!("Ready: the server repository was already set up, and you have access.\n");
     }
     show(&info);
-    println!("\nBACK UP the identity file. Without it, what's on the server can't be read.");
+    match info.identity.is_file() {
+        true => {
+            println!("\nBACK UP the identity file. Without it, what's on the server can't be read.")
+        }
+        false => println!(
+            "\nDon't delete that identity. Without it, what's on the server can't be read."
+        ),
+    }
     if new {
         let branch = git(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
         let branch = branch.unwrap_or_else(|_| "<branch>".to_owned());
@@ -154,6 +162,7 @@ fn init(url: Option<&str>, remote: &str, add: &[String]) -> Result<()> {
     } else {
         println!("To get what's there:\n  git fetch {remote}");
     }
+    warn(&info);
     Ok(())
 }
 
@@ -189,7 +198,9 @@ fn in_repository() -> Result<bool> {
 }
 
 fn info(remote: &str) -> Result<()> {
-    show(&open(remote, &urls(remote)?[0])?.info()?);
+    let info = open(remote, &urls(remote)?[0])?.info()?;
+    show(&info);
+    warn(&info);
     Ok(())
 }
 
@@ -198,21 +209,27 @@ fn rotate(remote: &str, add: &[String], remove: &[String]) -> Result<()> {
     let info = open(remote, &urls[0])?.rotate(add, remove)?;
     println!("Everything on the server is now encrypted with a new key.\n");
     show(&info);
+    match info.identity.is_file() {
+        true => println!(
+            "\nBACK UP the new identity file, and copy it to your other machines. Clones there\n\
+             switch to the new key once they have it."
+        ),
+        false => println!(
+            "\nClones on your other machines get it from there, and switch to the new key."
+        ),
+    }
     println!(
-        "\nBACK UP the new identity file. Then, for each other clone, copy it to that\n\
-         machine if it's yours, and run this in the clone:\n  git fit trust {}",
+        "Where a clone says that the key has CHANGED, such as other people's, run this in it:\n  \
+         git fit trust {}",
         info.fingerprint
     );
     if let Some(old) = &info.old_identity {
         println!(
             "\nThe old identity still opens copies made before now, but nothing pushed from\n\
-             here on:\n  {}",
-            old.display()
+             here on:\n  {old}"
         );
     }
-    for warning in &info.warnings {
-        eprintln!("fit: warning: {warning}");
-    }
+    warn(&info);
     // Usually the same server by another route. We know the key is right.
     for url in &urls[1..] {
         let shown = without_password(url);
@@ -229,13 +246,26 @@ fn rotate(remote: &str, add: &[String], remove: &[String]) -> Result<()> {
 }
 
 fn trust(remote: &str, id: &str) -> Result<()> {
+    let trust = |url: &str| {
+        let mut opened = match remote.contains("::") && !in_repository()? {
+            true => Remote::open(remote, url, None)?,
+            false => open(remote, url)?,
+        };
+        opened.trust(id)
+    };
     let mut accepted = false;
     let mut others = vec![];
+    let mut failed = None;
+    // One that doesn't work shouldn't keep the rest from working.
     for url in urls(remote)? {
-        match open(remote, &url)?.trust(id)? {
-            None => accepted = true,
-            Some(other) => others.push(other),
+        match trust(&url) {
+            Ok(None) => accepted = true,
+            Ok(Some(other)) => others.push(other),
+            Err(e) => failed = Some(e.context(without_password(&url))),
         }
+    }
+    if let Some(e) = failed {
+        return Err(e);
     }
     ensure!(
         accepted,
@@ -246,8 +276,17 @@ fn trust(remote: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn warn(info: &Info) {
+    for warning in &info.warnings {
+        eprintln!("fit: warning: {warning}");
+    }
+}
+
 fn show(info: &Info) {
-    println!("identity:     {}", info.identity.display());
+    println!("identity:     {}", info.identity);
+    if let Some(created) = &info.created {
+        println!("created:      {created}");
+    }
     println!("fingerprint:  {}", info.fingerprint);
     if info.others.is_empty() {
         println!("also open to: nobody else");
@@ -255,8 +294,8 @@ fn show(info: &Info) {
     for access in &info.others {
         // Post-quantum keys are about 2000 characters long.
         let short: String = access.public_key.chars().take(32).collect();
-        match &access.file {
-            Some(file) => println!("also open to: {short}... ({})", file.display()),
+        match &access.place {
+            Some(place) => println!("also open to: {short}... ({place})"),
             None => println!("also open to: {short}..."),
         }
     }
@@ -294,6 +333,7 @@ fn open(remote: &str, url: &str) -> Result<Remote> {
     }
     let mut opened = Remote::open(remote, url, Some(git_dir.into()))?;
     opened.progress = stderr().is_terminal();
+    opened.thorough = true;
     Ok(opened)
 }
 

@@ -76,7 +76,7 @@ impl Kind {
 
 /// Variables git exports to point at *a* repository. They must not follow us
 /// when we run git on a different one.
-const REPO_ENV: &[&str] = &[
+pub const REPO_ENV: &[&str] = &[
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_CONFIG",

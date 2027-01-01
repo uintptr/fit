@@ -1,20 +1,20 @@
 //! Creating, opening, checking and replacing a repository's key.
 
+use super::trust::config_dir;
 use super::url::{file_name, without_password};
 use super::{KEY_REF, Remote, Target, show};
 use crate::codec::Codec;
 use crate::config::{Config, RefName};
 use crate::crypto::{Cipher, Domain, Master};
 use crate::git::{Kind, Oid, PackWriter};
-use crate::identity::{self, Identities};
+use crate::identity::{self, Identities, Stored};
 use crate::map::Map;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use flate2::Compression;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The files in the commit at `KEY_REF`.
 const KEY_FILE: &str = "key.age";
@@ -33,9 +33,11 @@ pub(super) struct Key {
     server_names: HashMap<RefName, String>,
     /// What `KEY_REF` points to.
     commit: Oid,
-    /// The files of identities on this machine that open it. The first is the
-    /// most likely to be the user's own.
-    identities: Vec<PathBuf>,
+    /// The identities that open it. The first is the most likely to be the user's
+    /// own.
+    identities: Vec<Stored>,
+    /// What identities made for this repository call it.
+    place: String,
 }
 
 impl Key {
@@ -70,7 +72,8 @@ impl Key {
         map: Map,
         config: Config,
         commit: Oid,
-        identities: Vec<PathBuf>,
+        identities: Vec<Stored>,
+        place: String,
     ) -> Self {
         let names = config.names.iter();
         let mut key = Self {
@@ -82,24 +85,30 @@ impl Key {
             config,
             commit,
             identities: vec![],
+            place,
         };
-        let mut ranked: Vec<_> = identities.into_iter().map(|f| (key.rank(&f), f)).collect();
-        ranked.sort();
-        key.identities = ranked.into_iter().map(|(_, f)| f).collect();
+        key.identities = identities;
+        let ranks: Vec<_> = key.identities.iter().map(|i| key.rank(i)).collect();
+        let mut ranked: Vec<_> = ranks.into_iter().zip(key.identities).collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        key.identities = ranked.into_iter().map(|(_, i)| i).collect();
         key
     }
 
     /// How likely an identity is the user's own, rather than, say, one they made
     /// for someone else. Lower is likelier.
-    fn rank(&self, file: &Path) -> u8 {
-        let id = &self.cipher.id()[..8];
-        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    fn rank(&self, identity: &Stored) -> u8 {
+        let notes = identity.notes();
+        let id = self.cipher.id();
         match () {
-            // Made along with this very key.
-            _ if stem.ends_with(id) => 0,
-            // Made for this repository, or an earlier key of it.
-            _ if identity::is_ours(file) => 1,
-            _ => 2,
+            // Made along with this very key. The first ones only say so in their
+            // file's name.
+            _ if notes.iter().any(|n| n.key == id) || identity.name.ends_with(&id[..8]) => 0,
+            // Made for an earlier key of this repository.
+            _ if notes.iter().any(|n| n.url == self.place) => 1,
+            // Made by fit, as opposed to age-keygen.
+            _ if notes.iter().any(|n| !n.url.is_empty()) => 2,
+            _ => 3,
         }
     }
 }
@@ -121,9 +130,11 @@ impl fmt::Display for NotEmpty {
 }
 
 pub struct Info {
-    pub identity: PathBuf,
+    pub identity: Stored,
+    /// When the identity was made, if known.
+    pub created: Option<String>,
     /// The identity in use before, after rotating.
-    pub old_identity: Option<PathBuf>,
+    pub old_identity: Option<Stored>,
     pub fingerprint: String,
     pub others: Vec<Access>,
     /// What went wrong without keeping the command from doing its job.
@@ -133,54 +144,14 @@ pub struct Info {
 /// Someone who can open the repository, other than with `Info::identity`.
 pub struct Access {
     pub public_key: String,
-    /// The identity's file, if it happens to be on this machine too.
-    pub file: Option<PathBuf>,
+    /// Where the identity is, if we happen to have that too.
+    pub place: Option<String>,
 }
 
 impl Remote {
     // ---- opening ----
 
-    /// Opens the key in the mirror, if there is one, and checks that it's the
-    /// one we know.
-    pub(super) fn unlock(&mut self, start_over: bool) -> Result<()> {
-        self.key = None;
-        let trusted = self.trusted()?;
-        let Some(key) = self.open_key()? else {
-            ensure!(
-                start_over || trusted.is_none(),
-                "the repository on the server is gone: it has been emptied or recreated.\n\
-                 To set it up again, with a new key and only the people you add, run\n\
-                 \x20 git fit init [--add <key>]... {}",
-                self.init_arguments()
-            );
-            return Ok(());
-        };
-        let id = key.cipher.id();
-        // Anyone can encrypt a key of their own choosing to our public key. If
-        // the server swaps the key, using the new one would hand over whatever
-        // we push next.
-        match trusted.as_deref() {
-            None => self.trust_only(&[id])?,
-            Some([only]) if only == id => {}
-            // We replaced the key but didn't hear back. Now that we know it
-            // worked, the old one is no good any more.
-            Some([newest, ..]) if newest == id => self.trust_only(&[id])?,
-            Some(known) => ensure!(
-                known.iter().any(|k| k == id),
-                "the repository key on the server has CHANGED since last time.\n\
-                 If it was rotated, and `git fit rotate` showed the fingerprint\n\
-                 \x20 {id}\n\
-                 then accept it with\n\
-                 \x20 git fit trust {id}{}\n\
-                 Otherwise, someone may be trying to read what you push.",
-                self.argument()
-            ),
-        }
-        self.key = Some(key);
-        Ok(())
-    }
-
-    fn open_key(&self) -> Result<Option<Key>> {
+    pub(super) fn open_key(&self) -> Result<Option<Key>> {
         let refs = self.mirror_refs()?;
         let Some(&commit) = refs.get(KEY_REF.as_bytes()) else {
             if !refs.is_empty() {
@@ -188,52 +159,51 @@ impl Remote {
             }
             return Ok(None);
         };
+        let files = self
+            .mirror
+            .text(&["ls-tree", "--name-only", &commit.to_string()])?;
+        ensure!(
+            [KEY_FILE, CONFIG_FILE]
+                .iter()
+                .all(|f| files.lines().any(|l| l == *f)),
+            "this repository's key is stored in a way this version of fit doesn't know \
+             (made by a newer fit?)"
+        );
         let read = |file| {
             let object = format!("{commit}:{file}");
             self.mirror.run(&["cat-file", "blob", &object])
         };
-        let (master, identities) = Master::unwrap(&read(KEY_FILE)?, &self.identities()?)?;
+        let (master, identities) = Master::unwrap(&read(KEY_FILE)?, self.identities()?)?;
         let mut cipher = Cipher::new(&master);
         let config = cipher.open_text(Domain::Config, &read(CONFIG_FILE)?)?;
         let map = Map::open(&self.map_path(&cipher))?;
         let config = Config::parse(&config)?;
-        Ok(Some(Key::new(cipher, map, config, commit, identities)))
+        let place = self.place();
+        let key = Key::new(cipher, map, config, commit, identities, place);
+        Ok(Some(key))
     }
 
     fn map_path(&self, cipher: &Cipher) -> PathBuf {
         self.dir.join(format!("map-{}", cipher.id()))
     }
 
-    fn identities(&self) -> Result<Identities> {
-        let setting = ["--type=path", "--get", "fit.identities"];
-        if let Some(dir) = self.plain.config(&setting)?.pop() {
-            return Ok(Identities::new(dir.into()));
+    pub(super) fn identities(&self) -> Result<&Identities> {
+        if let Some(identities) = self.identities.get() {
+            return Ok(identities);
         }
-        let config = match std::env::var_os("XDG_CONFIG_HOME") {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ => Path::new(&std::env::var_os("HOME").context("HOME isn't set")?).join(".config"),
+        let setting = |args: &[&str]| anyhow::Ok(self.plain.config(args)?.pop());
+        let dir = match setting(&["--type=path", "--get", "fit.identities"])? {
+            Some(dir) => dir.into(),
+            None => config_dir()?.join("identities"),
         };
-        Ok(Identities::new(config.join("fit/identities")))
-    }
-
-    /// Fingerprints of the keys we accept. None before the first contact. More
-    /// than one, newest first, if we don't know whether replacing it worked.
-    fn trusted(&self) -> Result<Option<Vec<String>>> {
-        match fs::read_to_string(self.dir.join("trusted")) {
-            Ok(ids) => Ok(Some(ids.lines().map(str::to_owned).collect())),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).context("can't read the trusted fingerprint"),
-        }
-    }
-
-    fn trust_only(&self, ids: &[&str]) -> Result<()> {
-        let new = self.dir.join("trusted.new");
-        fs::write(&new, ids.join("\n"))?;
-        Ok(fs::rename(new, self.dir.join("trusted"))?)
+        let read = setting(&["--get", "fit.readCommand"])?;
+        let save = setting(&["--get", "fit.saveCommand"])?;
+        let identities = Identities::new(dir, read, save, self.thorough);
+        Ok(self.identities.get_or_init(|| identities))
     }
 
     /// How to name this remote to `git fit`, if it needs naming.
-    fn argument(&self) -> String {
+    pub(super) fn argument(&self) -> String {
         match self.name.as_str() {
             "origin" => String::new(),
             // Used by URL, without a name.
@@ -244,7 +214,7 @@ impl Remote {
         }
     }
 
-    fn init_arguments(&self) -> String {
+    pub(super) fn init_arguments(&self) -> String {
         match self.argument() {
             name if name.contains("::") => self.url_to_type(),
             name => format!("{}{name}", self.url_to_type()),
@@ -252,7 +222,7 @@ impl Remote {
     }
 
     /// For showing in a command. Stays out of logs if there's a password in it.
-    fn url_to_type(&self) -> String {
+    pub(super) fn url_to_type(&self) -> String {
         match without_password(&self.url) == self.url {
             true => self.url.clone(),
             false => "<url>".to_owned(),
@@ -262,17 +232,23 @@ impl Remote {
     // ---- replacing ----
 
     /// Makes a key, and an identity to go with it. The key is left in the mirror
-    /// for `install` to push.
-    fn new_key(&self, others: &[String], names: BTreeMap<String, RefName>) -> Result<Key> {
+    /// for `install` to push, after saving the identity. `replaces` is for the
+    /// user's other machines: the keys that they may still know.
+    fn new_key(
+        &self,
+        others: &[String],
+        names: BTreeMap<String, RefName>,
+        replaces: &[String],
+    ) -> Result<Key> {
         for r in others {
             identity::parse_recipient(r)?;
         }
         let master = Master::generate()?;
         let mut cipher = Cipher::new(&master);
-        // On disk before anything depends on it.
-        let url = without_password(&self.url);
+        let url = self.place();
         let name = format!("{}-{}", file_name(&url), &cipher.id()[..8]);
-        let (identity, public) = self.identities()?.create(&name, &url)?;
+        let identities = self.identities()?;
+        let (identity, public) = identities.generate(&name, &url, cipher.id(), replaces)?;
 
         let mut recipients = vec![public];
         for r in others {
@@ -298,7 +274,8 @@ impl Remote {
         let commit = pack.add(Kind::Commit, commit.as_bytes(), store)?;
         self.mirror.store(pack)?;
         let map = Map::open(&self.map_path(&cipher))?;
-        Ok(Key::new(cipher, map, config, commit, vec![identity]))
+        let identities = vec![identity];
+        Ok(Key::new(cipher, map, config, commit, identities, url))
     }
 
     /// Pushes a new key, along with refs encrypted with it: all of it, or
@@ -309,42 +286,44 @@ impl Remote {
     /// using another key.
     fn install(&self, new: &Key, updates: &[(String, Option<Oid>)]) -> Result<()> {
         let id = new.cipher.id();
-        let file = new.identities[0].display();
-        let before = self.trusted()?;
-        let before: Option<Vec<&str>> = before
-            .as_ref()
-            .map(|ids| ids.iter().map(String::as_str).collect());
-        // Accept both until we know which one the server has.
-        let either = [&[id][..], before.as_deref().unwrap_or_default()].concat();
-        self.trust_only(&either)?;
+        let identity = &new.identities[0];
+        let before = self.memory()?;
+        // Before anything depends on it.
+        self.identities()?.save(identity)?;
 
         let mut all = vec![(KEY_REF.to_owned(), Some(new.commit))];
         all.extend_from_slice(updates);
-        let report = self.push_mirror(&all, !updates.is_empty())?;
-        let installed = report.ok
+        if let Err(e) = self.expect(id) {
+            return Err(self.give_up(new, &format!("{e:#}")));
+        }
+        let sent = self.push_mirror(&all, !updates.is_empty());
+        let installed = sent.as_ref().is_ok_and(|report| report.ok)
             || match self.server_key() {
                 Ok(now) => now == Some(new.commit),
                 Err(e) => {
-                    if before.is_none() {
+                    if before.accepted().is_none() {
                         // Whichever key turns up, there's nothing to protect yet.
-                        fs::remove_file(self.dir.join("trusted"))?;
+                        self.forget(id).ok();
                     }
                     return Err(e.context(format!(
                         "lost contact while replacing the repository key, so it's unclear whether \
                          that worked.\n\
-                         KEEP the new identity, {file}, and back it up:\n\
+                         KEEP the new identity, {identity}, and back it up:\n\
                          it may be the only one that opens the repository now. Once the server is \
                          reachable, `git fit info` shows which one is in use"
                     )));
                 }
             };
         if installed {
-            // From here on the old key is no good, even if the server brings it
-            // back. If this fails, `unlock` sees to it.
-            self.trust_only(&[id]).ok();
+            // If this fails, `unlock` sees to it.
+            self.confirm(id).ok();
             return Ok(());
         }
 
+        let report = match sent {
+            Ok(report) => report,
+            Err(e) => return Err(self.give_up(new, &format!("{e:#}"))),
+        };
         let refusals = report.lines.iter().filter(|l| l.failed);
         let refusals: Vec<&str> = refusals.map(|l| l.summary.as_str()).collect();
         let mut why = "the server didn't accept the new key; nothing has changed there".to_owned();
@@ -353,16 +332,27 @@ impl Remote {
         }
         if refusals.is_empty() || refusals.iter().any(|r| r.contains("remote failure")) {
             // It didn't say no. It could conceivably still be working on it.
-            why += &format!("\n(kept the new identity, {file}, just in case)");
-        } else {
-            fs::remove_file(&new.identities[0])?;
-            fs::remove_file(self.map_path(&new.cipher))?;
-            match before {
-                Some(ids) => self.trust_only(&ids)?,
-                None => fs::remove_file(self.dir.join("trusted"))?,
-            }
+            bail!(
+                "{why}\n\
+                 Kept the new identity, {identity}, in case it still does.\n\
+                 If `git fit info` still doesn't show that one later, delete it: machines that\n\
+                 are new to the repository would expect its key"
+            );
         }
-        bail!(why)
+        Err(self.give_up(new, &why))
+    }
+
+    /// Undoes what was done for a key that isn't on the server. Returns the error
+    /// to report, with whatever the user has to do about it.
+    fn give_up(&self, new: &Key, why: &str) -> anyhow::Error {
+        fs::remove_file(self.map_path(&new.cipher)).ok();
+        // It doesn't hurt to keep expecting a key that only the user has.
+        self.forget(new.cipher.id()).ok();
+        let rest = match self.identities() {
+            Ok(identities) => identities.discard(&new.identities[0]),
+            Err(e) => format!("\nDelete {}: it isn't in use ({e:#})", new.identities[0]),
+        };
+        anyhow!("{why}{rest}")
     }
 
     /// The commit with the key that the server has right now.
@@ -378,7 +368,9 @@ impl Remote {
     fn create_key(&mut self, add: &[String]) -> Result<()> {
         let mut others = self.plain.config(&["--get-all", "fit.recipient"])?;
         others.extend_from_slice(add);
-        let key = self.new_key(&others, BTreeMap::new())?;
+        // If we know the server from before, it has been emptied since.
+        let history = self.memory()?.history();
+        let key = self.new_key(&others, BTreeMap::new(), &history)?;
         self.install(&key, &[])?;
         self.key = Some(key);
         Ok(())
@@ -390,11 +382,11 @@ impl Remote {
             self.create_key(&[])?;
             let key = self.key.as_ref().expect("just created");
             // Not something to miss, so not subject to --quiet.
-            eprintln!(
-                "fit: created this repository's identity: {}\n\
-                 fit: BACK IT UP. Without it, what's on the server can't be read.",
-                key.identities[0].display()
-            );
+            let identity = &key.identities[0];
+            eprintln!("fit: created this repository's identity: {identity}");
+            if identity.is_file() {
+                eprintln!("fit: BACK IT UP. Without it, what's on the server can't be read.");
+            }
         }
         Ok(())
     }
@@ -414,34 +406,54 @@ impl Remote {
                 "the server repository is already set up; to give access, use: git fit rotate --add"
             );
         }
-        Ok((self.describe(self.key.as_ref().expect("set up"))?, new))
+        Ok((self.describe(self.key.as_ref().expect("set up")), new))
     }
 
     pub fn info(&mut self) -> Result<Info> {
         let _lock = self.lock()?;
         self.refresh(false)?;
         let key = self.key.as_ref();
-        self.describe(key.context("nothing has been pushed there yet")?)
+        Ok(self.describe(key.context("nothing has been pushed there yet")?))
     }
 
-    fn describe(&self, key: &Key) -> Result<Info> {
+    /// Never fails: after changing something, the user has to hear about it.
+    fn describe(&self, key: &Key) -> Info {
+        let id = key.cipher.id();
         let identity = key.identities[0].clone();
-        let mut here = self.identities()?.public_keys()?;
-        let mut others = vec![];
-        for r in &key.config.recipients {
-            let file = here.remove(r);
-            if file.as_ref() != Some(&identity) {
-                let public_key = r.clone();
-                others.push(Access { public_key, file });
+        let mut warnings = vec![];
+        let found = self
+            .identities()
+            .and_then(|all| Ok((all.public_keys()?, all.notes()?)));
+        let (mut here, notes) = found.unwrap_or_else(|e| {
+            warnings.push(format!("can't tell what other identities are here: {e:#}"));
+            Default::default()
+        });
+        for n in notes {
+            if n.key != id && n.replaces.iter().any(|i| i == id) {
+                warnings.push(format!(
+                    "{} was made for a key to replace this one, but the server doesn't have that.\n\
+                     Either rotating failed, or the server has gone back to an older key. If you're \
+                     sure\nthat rotating failed, delete that identity: machines that are new to the \
+                     repository\nwould expect its key",
+                    n.place
+                ));
             }
         }
-        Ok(Info {
-            identity,
+        // Comparing where they are wouldn't do: two can look the same there.
+        let mine = identity.public_keys().unwrap_or_default();
+        let others = key.config.recipients.iter().filter(|r| !mine.contains(r));
+        let others = others.map(|r| Access {
+            public_key: r.clone(),
+            place: here.remove(r),
+        });
+        Info {
+            created: identity.created(id),
             old_identity: None,
-            fingerprint: key.cipher.id().to_owned(),
-            others,
-            warnings: vec![],
-        })
+            fingerprint: id.to_owned(),
+            others: others.collect(),
+            identity,
+            warnings,
+        }
     }
 
     /// Replaces the repository key and the user's identity, and encrypts
@@ -478,13 +490,23 @@ impl Remote {
                 previous: None,
             });
         }
-        let mut new = self.new_key(&others, names)?;
+        // Other machines may know an earlier key, if it was someone else who
+        // rotated last, or if they haven't been used for a while.
+        let mut history = vec![old.cipher.id().to_owned()];
+        history.extend(self.memory()?.history());
+        for n in old.identities[0].notes() {
+            // The same file, or the same identity, can be for others too.
+            if n.key == old.cipher.id() || n.url == old.place {
+                history.push(n.key);
+                history.extend(n.replaces);
+            }
+        }
+        let mut new = self.new_key(&others, names, &history)?;
         self.say("encrypting with the new key...");
         let tips = match self.encrypt(&mut new, &targets, &[]) {
             Ok((tips, _)) => tips,
             Err(e) => {
                 // Nobody has seen it yet.
-                fs::remove_file(&new.identities[0])?;
                 fs::remove_file(self.map_path(&new.cipher))?;
                 return Err(e);
             }
@@ -499,13 +521,7 @@ impl Remote {
         // It's done, and the user has to hear about the new identity no matter
         // what. So nothing after this may fail the command.
         let old_identity = old.identities[0].clone();
-        let mut info = self.describe(&new).unwrap_or_else(|_| Info {
-            identity: new.identities[0].clone(),
-            old_identity: None,
-            fingerprint: new.cipher.id().to_owned(),
-            others: vec![],
-            warnings: vec!["can't tell who else has access; see git fit info".to_owned()],
-        });
+        let mut info = self.describe(&new);
         info.old_identity = Some(old_identity);
         match self.carry_over(&mut old, &mut new) {
             Ok(problems) => info.warnings.extend(problems),
@@ -515,10 +531,7 @@ impl Remote {
         }
         drop((old, new));
         if let Err(e) = self.forget_objects() {
-            let dir = self.dir.display();
-            info.warnings.push(format!(
-                "can't clean up; it's safe to delete {dir}/mirror.git and {dir}/map-*: {e:#}"
-            ));
+            info.warnings.push(format!("{}: {e:#}", self.leftovers()));
         }
         Ok(info)
     }
@@ -532,15 +545,15 @@ impl Remote {
             .identities
             .iter()
             .filter(|f| old.rank(f) == old.rank(mine))
-            .map(|f| format!("\n  {}", f.display()))
+            .map(|f| format!("\n  {f}"))
             .collect();
         ensure!(
             equal.len() == 1,
             "several identities on this machine open the repository, and it's unclear which one\n\
-             to replace. Move the ones that aren't yours to another directory:{}",
+             to replace. Move the ones that aren't yours somewhere else:{}",
             equal.concat()
         );
-        let mine = identity::public_keys_in(mine)?;
+        let mine = mine.public_keys()?;
         let all = &old.config.recipients;
         let mut others: Vec<String> = all.iter().filter(|r| !mine.contains(r)).cloned().collect();
         for prefix in remove {
@@ -611,30 +624,10 @@ impl Remote {
         }
     }
 
-    /// Accepts the key now on the server, if it has this fingerprint. Otherwise
-    /// returns the one it has.
-    pub fn trust(&mut self, fingerprint: &str) -> Result<Option<String>> {
-        let _lock = self.lock()?;
-        self.update_mirror()?;
-        let key = self
-            .open_key()?
-            .context("nothing has been pushed there yet")?;
-        if key.cipher.id() != fingerprint {
-            return Ok(Some(key.cipher.id().to_owned()));
-        }
-        if self.trusted()?.is_some_and(|ids| ids == [fingerprint]) {
-            return Ok(None);
-        }
-        self.trust_only(&[fingerprint])?;
-        drop(key);
-        self.forget_objects()?;
-        Ok(None)
-    }
-
     /// Drops what only an old key could read from the mirror. The id maps have
     /// to go first, since they promise that everything in them is there. They
     /// are only caches.
-    fn forget_objects(&self) -> Result<()> {
+    pub(super) fn forget_objects(&self) -> Result<()> {
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with("map-") {
@@ -643,5 +636,11 @@ impl Remote {
         }
         self.mirror.run(&["repack", "--quiet", "-a", "-d"])?;
         Ok(())
+    }
+
+    /// What to say if that fails.
+    pub(super) fn leftovers(&self) -> String {
+        let dir = self.dir.display();
+        format!("can't clean up; it's safe to delete {dir}/mirror.git and {dir}/map-*")
     }
 }

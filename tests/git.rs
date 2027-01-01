@@ -458,8 +458,11 @@ fn rotating_locks_out_the_old_identity_and_keeps_everything() {
     assert_eq!(w.git("c", &["show", "origin/from-laptop:only-here"]), "x");
     w.git("c", &["fsck", "--strict"]);
 
-    // The laptop needs the new identity, and to be told that it's right.
+    // The laptop needs the new identity, and to be told that it's right if that
+    // was made by an older version.
     w.fails("laptop", "b", &["fetch"]);
+    let text = fs::read_to_string(&new_identity).unwrap();
+    fs::write(&new_identity, text.replace("# replaces: ", "# ")).unwrap();
     w.copy_identity(&new_identity, "laptop");
     let err = w.fails("laptop", "b", &["fetch"]);
     let id = fingerprint(&out);
@@ -1096,23 +1099,54 @@ fn a_rotation_that_loses_its_connection_still_counts() {
     assert!(w.fails("alice", "a", &["push"]).contains("CHANGED"));
 }
 
+impl World {
+    /// Runs `git fit` with a git that can't do one thing. Git puts its own
+    /// directory first in PATH, so this only works without going through git.
+    fn fit_without(&self, what: &str, dir: &str, args: &[&str]) -> Output {
+        let real = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap();
+        let script = format!("[ \"$1\" = {what} ] && exit 1\nexec {} \"$@\"", real.trim());
+        self.hook("shim/git", &script);
+        let mut fit = self.command(env!("CARGO_BIN_EXE_git-fit"), "alice", dir);
+        let path = std::env::var("PATH").unwrap();
+        let path = format!("{}:{path}", self.path("shim").display());
+        fit.args(args).env("PATH", path).output().unwrap()
+    }
+
+    /// Someone's identity file for the repository key with this fingerprint.
+    fn identity_for(&self, who: &str, id: &str) -> PathBuf {
+        let all = self.identities(who).into_iter();
+        let mut all = all.filter(|f| {
+            fs::read_to_string(f)
+                .unwrap()
+                .contains(&format!("key: {id}\n"))
+        });
+        all.next().expect("no identity for that key")
+    }
+
+    /// Like `git_as`, but returns what went to stderr.
+    fn heard(&self, who: &str, dir: &str, args: &[&str]) -> String {
+        let out = self.try_as(who, dir, args);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "git {args:?} in {dir}:\n{err}");
+        err
+    }
+
+    /// The directory fit has in a clone with one remote.
+    fn cache(&self, dir: &str) -> PathBuf {
+        let mut all = fs::read_dir(self.path(dir).join(".git/fit")).unwrap();
+        all.next().unwrap().unwrap().path()
+    }
+}
+
 #[test]
 fn trouble_after_rotating_does_not_hide_the_new_identity() {
     let w = World::new();
     w.pushed();
-    // A git that can't clean up. Git puts its own directory first in PATH, so
-    // this only works without going through `git fit`.
-    let real = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8(real.stdout).unwrap();
-    let script = format!("[ \"$1\" = repack ] && exit 1\nexec {} \"$@\"", real.trim());
-    w.hook("shim/git", &script);
-    let mut fit = w.command(env!("CARGO_BIN_EXE_git-fit"), "alice", "a");
-    let path = std::env::var("PATH").unwrap();
-    let path = format!("{}:{path}", w.path("shim").display());
-    let out = fit.arg("rotate").env("PATH", path).output().unwrap();
+    let out = w.fit_without("repack", "a", &["rotate"]);
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
@@ -1208,15 +1242,17 @@ fn separate_push_urls_are_covered() {
     w.commit("a", "f", "2");
     w.git("a", &["push", "-q"]);
     w.git("a", &["fetch", "-q"]);
-    let id = fingerprint(&{
-        w.git("a", &["fetch", "-q"]);
-        let id = fingerprint(&w.git("a", &["fit", "info"]));
-        w.git("b", &["fit", "trust", &id]);
-        w.git("b", &["fit", "rotate"])
-    });
-    w.fails("alice", "a", &["push", "origin", "main:new"]);
-    w.git("a", &["fit", "trust", &id]);
+    w.git("b", &["fit", "rotate"]);
     w.git("a", &["push", "-q", "origin", "main:new"]);
+    w.git("a", &["fetch", "-q"]);
+    // Someone else's has to be accepted, once for both.
+    let bob = w.keygen("bob");
+    w.git("a", &["fit", "rotate", "--add", &bob]);
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "c"]);
+    let id = fingerprint(&w.git_as("bob", "c", &["fit", "rotate"]));
+    w.fails("alice", "a", &["push", "origin", "main:newer"]);
+    w.git("a", &["fit", "trust", &id]);
+    w.git("a", &["push", "-q", "origin", "main:newer"]);
     w.git("a", &["fetch", "-q"]);
 }
 
@@ -1380,4 +1416,906 @@ fn init_handles_odd_names_defaults_and_passwords() {
     w.git("b", &["fit", "init", &server]);
     w.commit("b", "f", "1");
     w.git("b", &["push", "-q", "origin", "main"]);
+}
+
+/// The value of a line in an identity file, like `# created: `.
+fn noted(file: &Path, label: &str) -> String {
+    let text = fs::read_to_string(file).unwrap();
+    let value = text.lines().find_map(|l| l.strip_prefix(label));
+    value.unwrap_or_else(|| panic!("no {label}")).to_owned()
+}
+
+#[test]
+fn identity_files_say_what_they_are_for() {
+    let w = World::new();
+    w.pushed();
+    let file = &w.identities("alice")[0];
+    let info = w.git("a", &["fit", "info"]);
+    assert_eq!(noted(file, "# repository key: "), fingerprint(&info));
+    let created = noted(file, "# created: ");
+    assert!(
+        created.starts_with("20") && created.ends_with('Z'),
+        "{created}"
+    );
+    assert!(
+        info.contains(&format!("created:      {created}\n")),
+        "{info}"
+    );
+
+    let old = file.clone();
+    let out = w.git("a", &["fit", "rotate"]);
+    let new = w.identities("alice").into_iter().find(|f| *f != old);
+    let new = noted(&new.unwrap(), "# repository key: ");
+    assert_eq!(new, fingerprint(&out));
+    assert_ne!(new, noted(&old, "# repository key: "));
+}
+
+impl World {
+    /// Has a server present what another one has.
+    fn serve(&self, from: &str, at: &str) {
+        let from = self.path(from).display().to_string();
+        let args = ["fetch", "-q", "--prune", &from, "+refs/*:refs/*"];
+        self.git(at, &args);
+    }
+
+    /// Another server, with one commit from someone, and others who can read it.
+    /// Returns its key's fingerprint.
+    fn other_server(&self, who: &str, server: &str, add: &[&str]) -> String {
+        self.git(".", &["init", "-q", "--bare", server]);
+        let dir = format!("{server}-work");
+        self.git(".", &["init", "-q", &dir]);
+        self.commit(&dir, "whose", server);
+        let url = self.path(server).display().to_string();
+        let mut args = vec!["fit", "init"];
+        for key in add {
+            args.extend(["--add", key]);
+        }
+        args.push(&url);
+        let out = self.git_as(who, &dir, &args);
+        self.git_as(who, &dir, &["push", "-q", "origin", "main"]);
+        fingerprint(&out)
+    }
+
+    fn known_keys(&self, who: &str) -> String {
+        fs::read_to_string(self.path(who).join("fit/known_keys")).unwrap_or_default()
+    }
+}
+
+/// As if the identity had been made on a machine whose clock is wrong.
+fn backdate(file: &Path) {
+    let text = fs::read_to_string(file).unwrap();
+    let text = text.replace(&noted(file, "# created: "), "2020-01-01T00:00:00Z");
+    fs::write(file, text).unwrap();
+}
+
+#[test]
+fn a_new_clone_notices_a_swapped_key() {
+    let w = World::new();
+    w.pushed();
+    let file = w.identities("alice")[0].clone();
+    let good = fingerprint(&w.git("a", &["fit", "info"]));
+    // On the laptop, one more identity can be used, that says nothing about what
+    // it's for. The server knows both public keys.
+    w.copy_identity(&file, "laptop");
+    let shared = w.keygen("laptop");
+    let alice = noted(&file, "# public key: ");
+    let evil = w.other_server("eve", "evil.git", &[&alice, &shared]);
+    let sly = w.other_server("eve", "sly.git", &[&shared]);
+
+    w.git(".", &["init", "-q", "c"]);
+    w.commit("c", "f", "for alice's eyes only");
+    for (from, id) in [("evil.git", &evil), ("sly.git", &sly)] {
+        w.serve(from, "server.git");
+        let accept = format!("git fit trust {id} {}\n", w.url());
+        let before = w.server_objects();
+        for args in [
+            &["clone", "-q", &w.url(), "b"][..],
+            &["ls-remote", &w.url()],
+            &["-C", "c", "push", &w.url(), "main:other"],
+            // It isn't accepted by asking often enough.
+            &["-C", "c", "push", &w.url(), "main:other"],
+        ] {
+            let err = w.fails("laptop", ".", args);
+            assert!(err.contains("ISN'T THE ONE"), "{err}");
+            assert!(err.contains(&good) && err.contains(&accept), "{err}");
+        }
+        assert!(!w.path("b").exists());
+        assert_eq!(w.server_objects(), before);
+    }
+    // Where the repository has been used, it's known without the file.
+    w.serve("evil.git", "server.git");
+    let err = w.fails("alice", ".", &["clone", "-q", &w.url(), "b"]);
+    assert!(err.contains("CHANGED"), "{err}");
+    assert!(
+        err.contains(&format!("git fit trust {evil} {}\n", w.url())),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_new_clone_notices_a_rotated_key_coming_back() {
+    let w = World::new();
+    w.pushed();
+    let old = w.identities("alice")[0].clone();
+    w.git(".", &["init", "-q", "--bare", "before.git"]);
+    w.serve("server.git", "before.git");
+    w.git(".", &["clone", "-q", &w.url(), "b"]);
+    let id = fingerprint(&w.git("a", &["fit", "rotate"]));
+    backdate(&w.identity_for("alice", &id));
+    // Other clones on this machine know about it too.
+    w.git("b", &["fetch", "-q"]);
+    w.commit("b", "f", "for the new key only");
+    for file in w.identities("alice") {
+        w.copy_identity(&file, "laptop");
+    }
+    w.copy_identity(&old, "stale");
+
+    w.serve("before.git", "server.git");
+    let before = w.server_objects();
+    for args in [&["push"][..], &["clone", "-q", &w.url(), "../c"]] {
+        let err = w.fails("alice", "b", args);
+        assert!(err.contains("CHANGED"), "{err}");
+    }
+    let err = w.fails("laptop", ".", &["clone", "-q", &w.url(), "c"]);
+    assert!(err.contains("ISN'T THE ONE"), "{err}");
+    // Not even at a new address, where no file is about it by name.
+    w.git(".", &["init", "-q", "--bare", "moved.git"]);
+    w.serve("before.git", "moved.git");
+    let moved = format!("fit::{}", w.path("moved.git").display());
+    let err = w.fails("laptop", ".", &["clone", "-q", &moved, "c"]);
+    assert!(err.contains("ISN'T THE ONE"), "{err}");
+    assert_eq!(w.server_objects(), before);
+    // With nothing but the old file, there's no way to tell.
+    w.git_as("stale", ".", &["clone", "-q", &w.url(), "c"]);
+}
+
+#[test]
+fn a_new_clone_notices_another_repository_in_its_place() {
+    let w = World::new();
+    w.pushed();
+    w.other_server("alice", "shared.git", &[]);
+    for file in w.identities("alice") {
+        w.copy_identity(&file, "laptop");
+    }
+    w.serve("shared.git", "server.git");
+    let err = w.fails("laptop", ".", &["clone", "-q", &w.url(), "b"]);
+    assert!(err.contains("ISN'T THE ONE"), "{err}");
+
+    // One that has simply moved is fine, but gets mentioned.
+    fs::rename(w.path("shared.git"), w.path("renamed.git")).unwrap();
+    let url = format!("fit::{}", w.path("renamed.git").display());
+    let out = w.try_as("laptop", ".", &["clone", "-q", &url, "b"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("has the same key as"), "{err}");
+    assert_eq!(fs::read_to_string(w.path("b/whose")).unwrap(), "shared.git");
+}
+
+#[test]
+fn an_accepted_key_is_remembered_for_the_whole_machine() {
+    let w = World::new();
+    w.pushed();
+    let bob = w.keygen("bob");
+    let out = w.git("a", &["fit", "rotate", "--add", &bob]);
+    let id = fingerprint(&out);
+    let zeros = "0".repeat(32);
+
+    // Before there's a clone, with an identity that says nothing.
+    w.fails("bob", ".", &["fit", "trust", &zeros, &w.url()]);
+    assert_eq!(w.known_keys("bob"), "");
+    w.git_as("bob", ".", &["fit", "trust", &id, &w.url()]);
+    let evil = w.other_server("eve", "evil.git", &[&bob]);
+    w.git(".", &["init", "-q", "--bare", "good.git"]);
+    w.serve("server.git", "good.git");
+    w.serve("evil.git", "server.git");
+    let err = w.fails("bob", ".", &["clone", "-q", &w.url(), "b"]);
+    assert!(err.contains("CHANGED") && err.contains(&evil), "{err}");
+    w.serve("good.git", "server.git");
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "b"]);
+
+    // Bob rotates. Alice has to accept that once, wherever she does it.
+    w.git(".", &["clone", "-q", &w.url(), "c"]);
+    let files = w.identities("alice");
+    let text = |f: &PathBuf| fs::read_to_string(f).unwrap();
+    let before: Vec<String> = files.iter().map(text).collect();
+    let id = fingerprint(&w.git_as("bob", "b", &["fit", "rotate"]));
+    for (dir, args) in [
+        ("a", &["fetch"][..]),
+        ("c", &["fetch"]),
+        (".", &["clone", "-q", &w.url(), "d"]),
+    ] {
+        let err = w.fails("alice", dir, args);
+        assert!(err.contains("CHANGED"), "{err}");
+    }
+    w.git("a", &["fit", "trust", &id]);
+    w.git("c", &["fetch", "-q"]);
+    w.git(".", &["clone", "-q", &w.url(), "d"]);
+    for dir in ["a", "c", "d"] {
+        w.commit(dir, dir, "");
+        w.git(dir, &["push", "-q", "origin", &format!("HEAD:{dir}")]);
+        w.git(dir, &["fsck", "--strict"]);
+    }
+    // Identity files are never touched again.
+    assert_eq!(files.iter().map(text).collect::<Vec<_>>(), before);
+}
+
+#[test]
+fn an_identity_can_open_several_repositories() {
+    let w = World::new();
+    w.pushed();
+    let file = w.identities("alice")[0].clone();
+    let public = noted(&file, "# public key: ");
+    let id = w.other_server("bob", "second.git", &[&public]);
+    let second = format!("fit::{}", w.path("second.git").display());
+    w.copy_identity(&file, "laptop");
+    w.git_as("laptop", ".", &["clone", "-q", &second, "b1"]);
+    w.git_as("laptop", ".", &["fit", "trust", &id, &second]);
+    w.git_as("laptop", ".", &["clone", "-q", &w.url(), "b2"]);
+    w.git_as("laptop", ".", &["clone", "-q", &second, "b3"]);
+
+    // Several in one file.
+    w.other_server("alice", "third.git", &[]);
+    let files = w.identities("alice");
+    assert_eq!(files.len(), 2);
+    let texts = files.iter().map(|f| fs::read_to_string(f).unwrap());
+    let dir = w.path("tablet/fit/identities");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("all.txt"), texts.collect::<String>()).unwrap();
+    let third = format!("fit::{}", w.path("third.git").display());
+    w.git_as("tablet", ".", &["clone", "-q", &third, "c1"]);
+    w.git_as("tablet", ".", &["clone", "-q", &w.url(), "c2"]);
+    let info = w.git_as("tablet", "c1", &["fit", "info"]);
+    assert!(info.contains("created: "), "{info}");
+    // Each is still only good for its own.
+    w.copy_identity(&dir.join("all.txt"), "phone");
+    w.serve("third.git", "server.git");
+    let err = w.fails("phone", ".", &["clone", "-q", &w.url(), "d"]);
+    assert!(err.contains("ISN'T THE ONE"), "{err}");
+
+    // Rotating one of them has nothing to do with the others.
+    w.copy_identity(&dir.join("all.txt"), "office");
+    w.git_as("office", ".", &["clone", "-q", &third, "c3"]);
+    let id = fingerprint(&w.git_as("office", "c3", &["fit", "rotate"]));
+    let new = w.identity_for("office", &id);
+    assert_eq!(noted(&new, "# replaces: "), fingerprint(&info));
+}
+
+#[test]
+fn works_where_nothing_can_be_written() {
+    let w = World::new();
+    w.pushed();
+    let bob = w.keygen("bob");
+    let id = fingerprint(&w.git("a", &["fit", "rotate", "--add", &bob]));
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "b"]);
+    let file = w.identities("alice").into_iter();
+    let file = file.max_by_key(|f| noted(f, "# repository key: ") == id);
+    w.copy_identity(&file.unwrap(), "laptop");
+    let file = w.identities("laptop")[0].clone();
+    let dir = file.parent().unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+    // Keeps the shared file from being written, even by root.
+    let lock = w.path("laptop/fit/known_keys.lock");
+    fs::create_dir(&lock).unwrap();
+
+    // The clone remembers it instead.
+    let out = w.try_as("laptop", ".", &["clone", "-q", &w.url(), "c"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("can't remember the key"), "{err}");
+    assert_eq!(w.git_as("laptop", "c", &["fetch", "-q"]), "");
+    let id = fingerprint(&w.git_as("bob", "b", &["fit", "rotate"]));
+    let err = w.fails("laptop", "c", &["fetch"]);
+    assert!(err.contains("CHANGED"), "{err}");
+    w.git_as("laptop", "c", &["fit", "trust", &id]);
+    w.git_as("laptop", "c", &["fetch", "-q"]);
+    // Without a clone, it admits that it can't.
+    let err = w.fails("laptop", ".", &["fit", "trust", &id, &w.url()]);
+    assert!(err.contains("remember"), "{err}");
+    fs::remove_dir(&lock).unwrap();
+    w.git_as("laptop", ".", &["fit", "trust", &id, &w.url()]);
+    w.git_as("laptop", ".", &["clone", "-q", &w.url(), "d"]);
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn trust_goes_on_after_a_url_that_does_not_work() {
+    let w = World::new();
+    w.pushed();
+    let bob = w.keygen("bob");
+    w.git("a", &["fit", "rotate", "--add", &bob]);
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "b"]);
+    let id = fingerprint(&w.git("a", &["fit", "rotate"]));
+    let gone = format!("fit::{}", w.path("gone.git").display());
+    w.git("b", &["config", "remote.origin.pushurl", &gone]);
+    let err = w.fails("bob", "b", &["fit", "trust", &id]);
+    assert!(err.contains("gone.git"), "{err}");
+    w.git_as("bob", "b", &["fetch", "-q"]);
+}
+
+#[test]
+fn keys_are_remembered_by_what_a_url_means() {
+    let w = World::new();
+    // The same relative path, in two places.
+    for dir in ["x", "y"] {
+        fs::create_dir(w.path(dir)).unwrap();
+        w.other_server("alice", &format!("{dir}/server.git"), &[]);
+        w.git(dir, &["clone", "-q", "fit::server.git", "clone"]);
+        w.git(dir, &["ls-remote", "fit::../server.git"]);
+    }
+    assert!(!w.known_keys("alice").contains(" server.git"));
+
+    // Clones from before the shared file still notice, and add what they know.
+    let known = w.path("alice/fit/known_keys");
+    fs::remove_file(&known).unwrap();
+    let url = w.path("x/server.git").display().to_string();
+    w.git(
+        "x/clone",
+        &["remote", "set-url", "origin", &format!("fit::{url}")],
+    );
+    w.git("x/clone", &["fetch", "-q"]);
+    fs::remove_file(&known).unwrap();
+    w.git("x/clone", &["fetch", "-q"]);
+    assert!(w.known_keys("alice").contains(&url));
+    fs::remove_file(&known).unwrap();
+    w.serve("y/server.git", "x/server.git");
+    let err = w.fails("alice", "x/clone", &["fetch"]);
+    assert!(err.contains("CHANGED"), "{err}");
+}
+
+#[test]
+fn says_so_if_a_newer_version_is_needed() {
+    let w = World::new();
+    w.pushed();
+    let server = w.path("server.git").display().to_string();
+    let head = w.git("a", &["rev-parse", "main"]);
+    w.git(".", &["init", "-q", "k"]);
+    w.git("k", &["fetch", "-q", &server, "refs/fit/config"]);
+    w.git("k", &["checkout", "-q", "FETCH_HEAD"]);
+    let replace = ["push", "-q", "-f", &server, "HEAD:refs/fit/config"];
+
+    // Additions that can be ignored are.
+    w.commit("k", "more", "");
+    w.git("k", &replace);
+    w.git(".", &["clone", "-q", &w.url(), "b"]);
+    assert_eq!(w.git("b", &["rev-parse", "HEAD"]), head);
+
+    w.git("k", &["mv", "key.age", "key.new"]);
+    w.git("k", &["commit", "-qm", "another way to store the key"]);
+    w.git("k", &replace);
+    for args in [&["clone", "-q", &w.url(), "../c"][..], &["fetch"]] {
+        let err = w.fails("alice", "a", args);
+        assert!(err.contains("made by a newer fit?"), "{err}");
+    }
+}
+
+impl World {
+    /// Has everyone use the same password manager. Like some real ones, it keeps
+    /// what it's given in a git repository of its own.
+    fn password_manager(&self) {
+        self.git(".", &["init", "-q", "vault"]);
+        let vault = self.path("vault").display().to_string();
+        let script = format!(
+            "#!/bin/sh\nset -e\ncd '{vault}'\ncase $1 in\n\
+             show) echo show >> ../calls; cat \"$2\"* 2>/dev/null || :;;\n\
+             add) [ ! -e ../full ] || {{ echo 'vault is full' >&2; exit 3; }}\n\
+             mkdir -p \"$(dirname \"$2\")\"; cat > \"$2\"; git add -A; git commit -qm \"$2\"\n\
+             echo Saved.;;\nesac\n"
+        );
+        fs::write(self.path("pm"), script).unwrap();
+        fs::set_permissions(self.path("pm"), fs::Permissions::from_mode(0o755)).unwrap();
+        let pm = self.path("pm").display().to_string();
+        for (name, args) in [("fit.readCommand", "show fit/"), ("fit.saveCommand", "add")] {
+            self.git(".", &["config", "--global", name, &format!("{pm} {args}")]);
+        }
+    }
+
+    fn vault(&self) -> Vec<PathBuf> {
+        let files = fs::read_dir(self.path("vault/fit")).into_iter().flatten();
+        let mut files: Vec<_> = files.map(|f| f.unwrap().path()).collect();
+        files.sort();
+        files
+    }
+
+    /// How often the password manager was asked since the last time.
+    fn calls(&self) -> usize {
+        let calls = fs::read_to_string(self.path("calls")).unwrap_or_default();
+        fs::remove_file(self.path("calls")).ok();
+        calls.lines().count()
+    }
+}
+
+#[test]
+fn identities_can_live_in_a_password_manager() {
+    let w = World::new();
+    w.password_manager();
+    w.git(".", &["init", "-q", "a"]);
+    w.commit("a", "f", "1");
+    let server = w.path("server.git").display().to_string();
+    let out = w.git("a", &["fit", "init", &server]);
+    let id = fingerprint(&out);
+    let name = format!("server-{}", &id[..8]);
+    assert!(
+        out.contains(&format!("identity:     {name} (from fit.readCommand)\n")),
+        "{out}"
+    );
+    assert!(!out.contains("BACK UP"), "{out}");
+    assert_eq!(w.vault(), [w.path("vault/fit").join(&name)]);
+    assert_eq!(noted(&w.vault()[0], "# repository key: "), id);
+    // It's in the vault's repository, and nothing of it is in ours.
+    assert_eq!(
+        w.git("vault", &["log", "--format=%s"]),
+        format!("fit/{name}")
+    );
+    w.calls();
+    w.git("a", &["push", "-q", "-u", "origin", "main"]);
+    assert_eq!(w.git("a", &["rev-list", "--all", "--count"]), "1");
+    assert_eq!(w.calls(), 1);
+
+    // A new machine needs nothing but the settings. Ones that have the file don't
+    // bother the password manager.
+    w.git_as("laptop", ".", &["clone", "-q", &w.url(), "b"]);
+    fs::create_dir_all(w.path("desk/fit/identities")).unwrap();
+    let copy = w.path("desk/fit/identities/mine.txt");
+    fs::copy(&w.vault()[0], &copy).unwrap();
+    w.git_as("desk", ".", &["clone", "-q", &w.url(), "c"]);
+    w.calls();
+    w.git_as("desk", "c", &["fetch", "-q"]);
+    assert_eq!(w.calls(), 0);
+
+    // Having it in both places is still having it once.
+    let out = w.git_as("desk", "c", &["fit", "rotate"]);
+    assert!(out.contains("nobody else"), "{out}");
+    assert_eq!(w.vault().len(), 2);
+    assert_eq!(w.identities("desk"), [copy]);
+    // That's all there is to it: everywhere else, work goes on.
+    for (who, dir) in [("desk", "c"), ("alice", "a"), ("laptop", "b")] {
+        w.git_as(who, dir, &["pull", "-q"]);
+        w.commit(dir, dir, "");
+        w.git_as(who, dir, &["push", "-q"]);
+    }
+    let info = w.git("a", &["fit", "info"]);
+    assert_eq!(fingerprint(&info), fingerprint(&out));
+    assert!(w.identities("alice").is_empty() && w.identities("laptop").is_empty());
+    w.git_as("tablet", ".", &["clone", "-q", &w.url(), "d"]);
+    assert_eq!(w.git("d", &["rev-list", "--all", "--count"]), "4");
+}
+
+#[test]
+fn the_users_other_machines_follow_a_rotation_but_never_back() {
+    let w = World::new();
+    w.pushed();
+    let first = w.identities("alice")[0].clone();
+    w.copy_identity(&first, "laptop");
+    // By another route to the same server, as with ssh and https.
+    let route = format!("fit::file://{}", w.path("server.git").display());
+    w.git_as("laptop", ".", &["clone", "-q", &route, "b"]);
+    w.git(".", &["init", "-q", "--bare", "before.git"]);
+    w.serve("server.git", "before.git");
+    let id = fingerprint(&w.git("a", &["fit", "rotate"]));
+    let second = w.identity_for("alice", &id);
+    backdate(&second);
+
+    // The new file is all it takes.
+    w.fails("laptop", "b", &["fetch"]);
+    fs::remove_file(&w.identities("laptop")[0]).unwrap();
+    w.copy_identity(&second, "laptop");
+    let err = w.heard("laptop", "b", &["fetch"]);
+    assert!(err.contains("was rotated"), "{err}");
+    w.git_as("laptop", "b", &["fsck", "--strict"]);
+    assert_eq!(w.git_as("laptop", "b", &["fetch", "-q"]), "");
+
+    // Both files are there when the old key comes back.
+    w.copy_identity(&first, "laptop");
+    w.git(".", &["init", "-q", "--bare", "after.git"]);
+    w.serve("server.git", "after.git");
+    w.serve("before.git", "server.git");
+    for (who, dir) in [("alice", "a"), ("laptop", "b")] {
+        let err = w.fails(who, dir, &["fetch"]);
+        assert!(err.contains("CHANGED"), "{err}");
+    }
+    // Nor does another repository's key do, however new its identity is.
+    w.other_server("alice", "other.git", &[]);
+    for file in w.identities("alice") {
+        w.copy_identity(&file, "laptop");
+    }
+    w.serve("other.git", "server.git");
+    for (who, dir) in [("alice", "a"), ("laptop", "b")] {
+        let err = w.fails(who, dir, &["fetch"]);
+        assert!(err.contains("CHANGED"), "{err}");
+    }
+    w.serve("after.git", "server.git");
+
+    // The laptop then misses several, of which one is someone else's.
+    let bob = w.keygen("bob");
+    let third = fingerprint(&w.git("a", &["fit", "rotate", "--add", &bob]));
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "c"]);
+    let bobs = fingerprint(&w.git_as("bob", "c", &["fit", "rotate"]));
+    w.git("a", &["fit", "trust", &bobs]);
+    let last = fingerprint(&w.git("a", &["fit", "rotate"]));
+    let newest = w.identity_for("alice", &last);
+    let all = [&bobs, &third, &id, &noted(&first, "# repository key: ")];
+    let all: Vec<_> = all.iter().map(|id| id.as_str()).collect();
+    assert_eq!(noted(&newest, "# replaces: "), all.join(","));
+    w.copy_identity(&newest, "laptop");
+    let err = w.heard("laptop", "b", &["fetch"]);
+    assert!(err.contains("was rotated"), "{err}");
+    // It doesn't stop at one that has been replaced since.
+    w.copy_identity(&first, "desk");
+    w.serve("before.git", "server.git");
+    w.git_as("desk", ".", &["clone", "-q", &w.url(), "d"]);
+    w.serve("after.git", "server.git");
+    for file in [&second, &newest] {
+        w.copy_identity(file, "desk");
+    }
+    let err = w.fails("desk", "d", &["fetch"]);
+    assert!(err.contains("CHANGED"), "{err}");
+}
+
+#[test]
+fn a_rotation_makes_up_for_what_older_identities_do_not_say() {
+    let w = World::new();
+    w.pushed();
+    // Bob has one from age-keygen, on two machines.
+    let bob = w.keygen("bob");
+    w.copy_identity(&w.identities("bob")[0], "laptop");
+    w.git("a", &["fit", "rotate", "--add", &bob]);
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "b"]);
+    w.git_as("laptop", ".", &["clone", "-q", &w.url(), "c"]);
+    // The laptop hears of neither this rotation nor of Bob's own.
+    let id = fingerprint(&w.git("a", &["fit", "rotate"]));
+    w.git_as("bob", "b", &["fit", "trust", &id]);
+    let id = fingerprint(&w.git_as("bob", "b", &["fit", "rotate"]));
+    w.copy_identity(&w.identity_for("bob", &id), "laptop");
+    let err = w.heard("laptop", "c", &["fetch"]);
+    assert!(err.contains("was rotated"), "{err}");
+}
+
+#[test]
+fn a_clone_is_not_misled_by_what_another_one_accepted() {
+    let w = World::new();
+    w.pushed();
+    // Bob's identity says nothing about which key to expect.
+    let bob = w.keygen("bob");
+    let good = fingerprint(&w.git("a", &["fit", "rotate", "--add", &bob]));
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "b"]);
+    // As if the clone was from before there was a shared file.
+    let known = w.path("bob/fit/known_keys");
+    fs::remove_file(&known).unwrap();
+    let evil = w.other_server("eve", "evil.git", &[&bob]);
+    w.git(".", &["init", "-q", "--bare", "good.git"]);
+    w.serve("server.git", "good.git");
+    w.serve("evil.git", "server.git");
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "fooled"]);
+    assert!(w.known_keys("bob").contains(&evil));
+    for _ in 0..2 {
+        let err = w.fails("bob", "b", &["fetch"]);
+        assert!(err.contains("CHANGED"), "{err}");
+    }
+    // With the right one, work goes on where it's known.
+    w.serve("good.git", "server.git");
+    w.git_as("bob", "b", &["fetch", "-q"]);
+    let err = w.fails("bob", "fooled", &["fetch"]);
+    assert!(err.contains("CHANGED") && err.contains(&good), "{err}");
+    // Having been told, all of them know.
+    w.git_as("bob", "b", &["fit", "trust", &good]);
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "c"]);
+    w.serve("evil.git", "server.git");
+    for dir in ["b", "c", "fooled"] {
+        let err = w.fails("bob", dir, &["fetch"]);
+        assert!(err.contains("CHANGED"), "{err}");
+    }
+}
+
+#[test]
+fn a_rotation_that_may_still_arrive_is_explained() {
+    let w = World::new();
+    w.pushed();
+    let old = w.identities("alice");
+    let id = fingerprint(&w.git("a", &["fit", "info"]));
+    w.hook("server.git/hooks/pre-receive", "kill -9 $PPID");
+    let err = w.fails("alice", "a", &["fit", "rotate"]);
+    fs::remove_file(w.path("server.git/hooks/pre-receive")).unwrap();
+    let left = w.identities("alice").into_iter().find(|f| !old.contains(f));
+    let left = left.expect("deleted it");
+    let shown = left.display().to_string();
+    assert!(
+        err.contains(&format!("Kept the new identity, {shown}")),
+        "{err}"
+    );
+    assert!(err.contains("delete it"), "{err}");
+
+    // It's in the way on new machines. Here, one can find out.
+    for file in w.identities("alice") {
+        w.copy_identity(&file, "laptop");
+    }
+    let err = w.fails("laptop", ".", &["clone", "-q", &w.url(), "b"]);
+    assert!(
+        err.contains("ISN'T THE ONE") && err.contains("either rotating failed"),
+        "{err}"
+    );
+    let err = w.heard("alice", "a", &["fit", "info"]);
+    assert!(
+        err.contains(&format!("{shown} was made for a key to replace")),
+        "{err}"
+    );
+    fs::remove_file(
+        w.path("laptop/fit/identities")
+            .join(left.file_name().unwrap()),
+    )
+    .unwrap();
+    w.git_as("laptop", ".", &["clone", "-q", &w.url(), "b"]);
+    assert_eq!(fingerprint(&w.git("a", &["fit", "info"])), id);
+
+    // Trying again settles it, with or without the leftover.
+    w.git("a", &["fit", "rotate"]);
+    assert_eq!(w.heard("alice", "a", &["fit", "info"]), "");
+    for file in w.identities("alice") {
+        w.copy_identity(&file, "desk");
+    }
+    w.git_as("desk", ".", &["clone", "-q", &w.url(), "c"]);
+}
+
+#[test]
+fn nothing_is_left_of_a_rotation_that_never_started() {
+    let w = World::new();
+    w.pushed();
+    let (identities, known) = (w.identities("alice"), w.known_keys("alice"));
+    let unchanged = || {
+        assert_eq!(w.identities("alice"), identities);
+        assert_eq!(w.known_keys("alice"), known);
+        w.git("a", &["fetch", "-q"]);
+    };
+    // Not able to remember the new key.
+    let blocked = w.cache("a").join("trusted.new");
+    fs::create_dir(&blocked).unwrap();
+    w.fails("alice", "a", &["fit", "rotate"]);
+    fs::remove_dir(&blocked).unwrap();
+    unchanged();
+    // Not able to prepare the push.
+    let out = w.fit_without("update-ref", "a", &["rotate"]);
+    assert!(!out.status.success());
+    unchanged();
+    w.git("a", &["fit", "rotate"]);
+}
+
+#[test]
+fn a_refused_rotation_does_not_undo_one_that_worked() {
+    let w = World::new();
+    w.pushed();
+    w.git(".", &["clone", "-q", &w.url(), "b"]);
+    // While one is on its way, another one overtakes it.
+    let root = w.root.path().display();
+    w.hook(
+        "server.git/hooks/pre-receive",
+        &format!(
+            "[ ! -e {root}/once ] || exit 0\ntouch {root}/once\n\
+             as alice b && git fit rotate > {root}/out"
+        ),
+    );
+    w.fails("alice", "a", &["fit", "rotate"]);
+    let id = fingerprint(&fs::read_to_string(w.path("out")).unwrap());
+    let known = w.known_keys("alice");
+    let line = known.lines().last().unwrap();
+    assert!(line.contains(&id), "{known}");
+    w.git("b", &["fetch", "-q"]);
+    w.git("a", &["fetch", "-q"]);
+    let line = w.known_keys("alice").lines().last().unwrap().to_owned();
+    assert!(line.starts_with(&format!("{id} ")), "{line}");
+    w.git("a", &["fit", "rotate"]);
+    w.git("b", &["fetch", "-q"]);
+}
+
+#[test]
+fn not_being_able_to_clean_up_does_not_stop_a_clone() {
+    let w = World::new();
+    w.pushed();
+    let bob = w.keygen("bob");
+    w.git("a", &["fit", "rotate", "--add", &bob]);
+    w.git(".", &["clone", "-q", &w.url(), "b"]);
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "c"]);
+    for dir in ["b", "c"] {
+        fs::create_dir(w.cache(dir).join("map-stuck")).unwrap();
+    }
+    w.commit("a", "f", "1");
+    w.git("a", &["push", "-q"]);
+    let id = fingerprint(&w.git("a", &["fit", "rotate"]));
+    let pull = w.heard("alice", "b", &["pull", "-q"]);
+    let trust = w.heard("bob", "c", &["fit", "trust", &id]);
+    for err in [pull, trust] {
+        assert!(err.contains("can't clean up"), "{err}");
+    }
+    w.git_as("bob", "c", &["pull", "-q"]);
+    for (who, dir) in [("alice", "b"), ("bob", "c")] {
+        assert_eq!(fs::read_to_string(w.path(dir).join("f")).unwrap(), "1");
+        assert_eq!(w.heard(who, dir, &["fetch", "-q"]), "");
+    }
+}
+
+#[test]
+fn a_damaged_memory_is_no_reason_to_trust_the_server() {
+    let w = World::new();
+    w.pushed();
+    let id = fingerprint(&w.git("a", &["fit", "info"]));
+    let clone = w.cache("a").join("trusted");
+    let shared = w.path("alice/fit/known_keys");
+    // As after losing power at the wrong moment.
+    fs::write(&clone, "").unwrap();
+    w.git("a", &["fetch", "-q"]);
+    assert_eq!(fs::read_to_string(&clone).unwrap(), id);
+    fs::write(&clone, "").unwrap();
+    fs::remove_file(&shared).unwrap();
+    let err = w.fails("alice", "a", &["fetch"]);
+    assert!(err.contains("CHANGED"), "{err}");
+    w.git("a", &["fit", "trust", &id]);
+    w.git("a", &["fetch", "-q"]);
+    fs::write(&shared, "garbage\n").unwrap();
+    let err = w.fails("alice", "a", &["fetch"]);
+    assert!(err.contains("line 1 of"), "{err}");
+}
+
+#[test]
+fn an_unreadable_identity_may_have_something_to_say() {
+    let w = World::new();
+    w.pushed();
+    let bob = w.keygen("bob");
+    w.git("a", &["fit", "rotate", "--add", &bob]);
+    let dir = w.path("bob/fit/identities");
+    fs::write(dir.join("photo.txt"), [0xff, 0xd8, 0xff]).unwrap();
+    fs::create_dir(dir.join("old.txt")).unwrap();
+    w.git_as("bob", ".", &["clone", "-q", &w.url(), "b"]);
+    // On a disk that isn't there right now.
+    symlink(w.path("usb/server.txt"), dir.join("server.txt")).unwrap();
+    w.git_as("bob", "b", &["fetch", "-q"]);
+    fs::remove_file(w.path("bob/fit/known_keys")).unwrap();
+    let err = w.fails("bob", ".", &["clone", "-q", &w.url(), "c"]);
+    assert!(err.contains("can't check which key to expect"), "{err}");
+    assert!(err.contains("server.txt"), "{err}");
+}
+
+#[test]
+fn identities_in_a_password_manager_can_look_alike() {
+    let w = World::new();
+    w.password_manager();
+    w.pushed();
+    let server = w.path("server.git").display().to_string();
+    // One made for another repository has access too.
+    w.other_server("alice", "second.git", &[]);
+    let other = w
+        .vault()
+        .into_iter()
+        .find(|f| f.display().to_string().contains("second"));
+    let other = other.unwrap();
+    let key = noted(&other, "# public key: ");
+    let id = fingerprint(&w.git("a", &["fit", "rotate", "--add", &key]));
+    let mine = w.path("vault/fit").join(format!("server-{}", &id[..8]));
+
+    // One that was made by an older version, and filed by hand.
+    let full = fs::read_to_string(&mine).unwrap();
+    let old = full
+        .replace("# repository key: ", "# ")
+        .replace("# replaces: ", "# ");
+    fs::write(&mine, format!("# from the old laptop\n{old}")).unwrap();
+    let info = w.git("a", &["fit", "info"]);
+    assert!(info.contains("identity:     server (from"), "{info}");
+    assert!(info.contains("... (second-"), "{info}");
+    // Now the other one looks just like it. It still has access.
+    let text = fs::read_to_string(&other).unwrap();
+    let alike = text.replace(&noted(&other, "# fit identity for "), &server);
+    fs::write(&other, alike.replace("# repository key: ", "# ")).unwrap();
+    let info = w.git("a", &["fit", "info"]);
+    assert!(info.contains("... (server (from"), "{info}");
+    fs::write(&other, text).unwrap();
+
+    // Having it twice is no problem either.
+    fs::write(w.path("vault/fit/copy"), &full).unwrap();
+    fs::write(w.path("vault/fit/spare"), &full).unwrap();
+    let out = w.git("a", &["fit", "rotate"]);
+    assert_eq!(out.matches("also open to").count(), 1, "{out}");
+    assert!(out.contains("... (second-"), "{out}");
+    w.git("a", &["push", "-q", "origin", "main:more"]);
+}
+
+#[test]
+fn says_what_to_do_if_other_identities_cannot_be_read() {
+    let w = World::new();
+    w.git(".", &["init", "-q", "a"]);
+    w.commit("a", "f", "1");
+    let command = "echo hunter2 > /dev/null; exit 1";
+    w.git("a", &["config", "fit.readCommand", command]);
+    let server = w.path("server.git").display().to_string();
+    // By the time it matters, the server is set up.
+    let out = w.try_as("alice", "a", &["fit", "init", &server]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains("BACK UP"), "{stdout}");
+    assert!(
+        stderr.contains("can't tell what other identities"),
+        "{stderr}"
+    );
+    w.git("a", &["push", "-q", "origin", "main"]);
+    // The command may have a token in it.
+    fs::remove_file(&w.identities("alice")[0]).unwrap();
+    let err = w.fails("alice", "a", &["fetch"]);
+    assert!(err.contains("fit.readCommand failed"), "{err}");
+    assert!(
+        !err.contains("hunter2") && !stderr.contains("hunter2"),
+        "{err}"
+    );
+}
+
+#[test]
+fn nothing_changes_if_the_password_manager_does_not_work() {
+    let w = World::new();
+    w.password_manager();
+    w.git(".", &["init", "-q", "a"]);
+    w.commit("a", "f", "1");
+    let server = w.path("server.git").display().to_string();
+    let read = w.git("a", &["config", "fit.readCommand"]);
+    let init = ["fit", "init", &server];
+
+    fs::write(w.path("full"), "").unwrap();
+    let err = w.fails("alice", "a", &init);
+    assert!(err.contains("vault is full"), "{err}");
+    assert!(err.contains("nothing has been changed"), "{err}");
+    fs::remove_file(w.path("full")).unwrap();
+    // It has to be readable again, not only saved.
+    for (command, problem) in [
+        ("true", "doesn't print the new identity"),
+        ("echo Welcome; false", "can't read identities"),
+    ] {
+        w.git("a", &["config", "fit.readCommand", command]);
+        let before = w.vault();
+        let err = w.fails("alice", "a", &init);
+        assert!(err.contains(problem), "{err}");
+        // That did save it, and nobody else would mention it.
+        let left = w.vault().into_iter().find(|f| !before.contains(f)).unwrap();
+        let name = left.file_name().unwrap().to_str().unwrap();
+        assert!(err.contains(&format!("Delete fit/{name} from")), "{err}");
+    }
+    w.git(".", &["config", "--global", "--unset", "fit.readCommand"]);
+    w.git("a", &["config", "--unset", "fit.readCommand"]);
+    let err = w.fails("alice", "a", &init);
+    assert!(err.contains("fit.readCommand isn't"), "{err}");
+    assert_eq!(w.server_ref(""), "");
+    assert!(w.identities("alice").is_empty());
+    w.git(".", &["config", "--global", "fit.readCommand", &read]);
+    let id = fingerprint(&w.git("a", &init));
+    w.git("a", &["push", "-q", "origin", "main"]);
+
+    // If the server refuses, one is left over, and has to be mentioned.
+    w.hook("server.git/hooks/update", "exit 1");
+    let (refs, before) = (w.git("server.git", &["for-each-ref"]), w.vault());
+    let err = w.fails("alice", "a", &["fit", "rotate"]);
+    let after = w.vault();
+    let left: Vec<_> = after.iter().filter(|f| !before.contains(f)).collect();
+    assert_eq!(left.len(), 1);
+    let name = left[0].file_name().unwrap().to_str().unwrap();
+    assert!(err.contains(&format!("Delete fit/{name} from")), "{err}");
+    assert_eq!(w.git("server.git", &["for-each-ref"]), refs);
+    w.git("a", &["fetch", "-q"]);
+
+    // Locked, it's in the way only where it's needed.
+    w.git(
+        ".",
+        &[
+            "config",
+            "--global",
+            "fit.readCommand",
+            "echo locked >&2; false",
+        ],
+    );
+    let err = w.fails("alice", "a", &["fetch"]);
+    assert!(
+        err.contains("locked") && err.contains("can't read identities"),
+        "{err}"
+    );
+    let dir = w.path("alice/fit/identities");
+    fs::create_dir_all(&dir).unwrap();
+    let kept = w.path("vault/fit").join(format!("server-{}", &id[..8]));
+    fs::copy(kept, dir.join("any.txt")).unwrap();
+    w.git("a", &["fetch", "-q"]);
 }
